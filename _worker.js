@@ -14,7 +14,8 @@
 // Optional binding:
 //   TIERS_KV               KV namespace; webhooks flag changed accounts here so
 //                          the next request re-checks Patreon immediately, and
-//                          the creator's live site settings live under 'site'
+//                          the creator's live site settings live under 'site',
+//                          and the preview build's slideshow images under 'img:<id>'
 // Owning a Patreon campaign grants nothing on its own — set OWNER_IDS to your
 // own Patreon user id (visible at /api/patreon/me once signed in).
 
@@ -141,6 +142,8 @@ export default {
     if (p === '/api/patreon/debug')    return debugIdentity(request, env);
     if (p === '/api/patreon/webhook')  return webhook(request, env);
     if (p === '/api/site')             return request.method === 'GET' ? siteGet(env) : sitePost(request, env);
+    if (p === '/api/site/image')       return siteImagePost(request, env);
+    if (p.startsWith('/img/preview/')) return siteImageGet(p.slice('/img/preview/'.length), env);
     if (p === '/api/patreon/logout')   return logout(url);
     if (p === '/api/build-id')         return buildIdLookup(request, env, url);
     if (p === '/api/download') {
@@ -599,9 +602,15 @@ const SITE_DEFAULTS = {
   previewName: 'Update 57 - Preview 1',
   previewLink: 'https://www.patreon.com/primemods/posts/coming-sep-1st-168105932',
   previewEnabled: false,
-  previewSoonLabel: 'COMING SEPTEMBER'
+  previewSoonLabel: 'COMING SEPTEMBER',
+  previewImages: []          // ids of uploaded images, in slideshow order
 };
 const SITE_FIELDS = Object.keys(SITE_DEFAULTS);
+const IMG_ID = /^[a-f0-9]{24}$/;
+const IMG_MAX = 12;                       // images in the slideshow
+const IMG_BYTES = 4 * 1024 * 1024;        // per image, after the page shrinks it
+const IMG_TYPES = ['image/webp', 'image/jpeg', 'image/png', 'image/gif'];
+const IMG_PENDING_TTL = 60 * 60 * 24 * 2; // uploads never saved expire after 2 days
 
 async function readSite(env) {
   let stored = null;
@@ -611,6 +620,7 @@ async function readSite(env) {
   const out = { ...SITE_DEFAULTS };
   if (stored && typeof stored === 'object') {
     for (const k of SITE_FIELDS) if (k in stored) out[k] = stored[k];
+    if (!Array.isArray(out.previewImages)) out.previewImages = [];
     out.updatedAt = Number(stored.updatedAt) || 0;
   }
   return out;
@@ -641,6 +651,14 @@ function cleanSite(input) {
   if (e) return { error: e };
   if (typeof input.previewEnabled !== 'boolean') return { error: 'previewEnabled must be true or false.' };
   out.previewEnabled = input.previewEnabled;
+  // Optional, so an older page that doesn't send it can't wipe the list.
+  if ('previewImages' in input) {
+    const list = input.previewImages;
+    if (!Array.isArray(list) || list.length > IMG_MAX) return { error: 'previewImages must be a list of up to ' + IMG_MAX + '.' };
+    if (!list.every(id => typeof id === 'string' && IMG_ID.test(id))) return { error: 'previewImages has an invalid id.' };
+    if (new Set(list).size !== list.length) return { error: 'previewImages has a duplicate.' };
+    out.previewImages = list;
+  }
   return { value: out };
 }
 
@@ -655,25 +673,80 @@ async function sitePost(request, env) {
   // Same-origin only. The cookie is SameSite=Lax, which already keeps it off
   // cross-site POSTs; the Origin check and the custom header (which forces a
   // CORS preflight this Worker never answers) close the remaining gaps.
-  const url = new URL(request.url);
-  let originHost = '';
-  try { originHost = new URL(request.headers.get('origin') || '').host; } catch { originHost = ''; }
-  if (!originHost || originHost !== url.host) return text('Cross-origin request refused.', 403);
-  if (request.headers.get('x-phdt') !== 'site') return text('Missing request header.', 403);
   if (!(request.headers.get('content-type') || '').toLowerCase().startsWith('application/json')) return text('JSON only.', 415);
-
-  const session = await readCookie(request, env);          // signature-checked
-  if (!session || !session.uid) return text('Sign in first.', 401);
-  const g = grants(session.uid, session.tiers, env);        // OWNER_IDS, server-side
-  if (!g.owner) return text('Creator account only.', 403);
-  if (!env.TIERS_KV) return text('TIERS_KV is not bound.', 503);
+  const { session, denied } = await ownerOnly(request, env);
+  if (denied) return denied;
 
   let body;
   try { body = await request.json(); } catch { return text('Bad JSON.', 400); }
   const { value, error } = cleanSite(body);
   if (error) return json({ ok: false, error }, 400);
+
+  const before = (await readSite(env)).previewImages;
+  if (value.previewImages) {
+    // Newly listed images were uploaded as pending (expiring); keep them for good.
+    for (const id of value.previewImages) {
+      if (before.includes(id)) continue;
+      const { value: bytes, metadata } = await env.TIERS_KV.getWithMetadata('img:' + id, { type: 'arrayBuffer' });
+      if (!bytes) return json({ ok: false, error: 'An image expired before saving. Add it again.' }, 400);
+      await env.TIERS_KV.put('img:' + id, bytes, { metadata });
+    }
+  } else {
+    value.previewImages = before;
+  }
   await env.TIERS_KV.put(SITE_KEY, JSON.stringify({ ...value, updatedAt: Date.now(), updatedBy: session.uid }));
+  // Images taken out of the list are deleted once the new list is stored.
+  for (const id of before) if (!value.previewImages.includes(id)) await env.TIERS_KV.delete('img:' + id);
   return json({ ok: true, site: await readSite(env) });
+}
+
+/* Same-origin, signed-cookie, OWNER_IDS check shared by every settings write.
+   The Origin check and the custom header (which forces a CORS preflight this
+   Worker never answers) keep other sites from posting with the cookie. */
+async function ownerOnly(request, env) {
+  const url = new URL(request.url);
+  let originHost = '';
+  try { originHost = new URL(request.headers.get('origin') || '').host; } catch { originHost = ''; }
+  if (!originHost || originHost !== url.host) return { denied: text('Cross-origin request refused.', 403) };
+  if (request.headers.get('x-phdt') !== 'site') return { denied: text('Missing request header.', 403) };
+  const session = await readCookie(request, env);          // signature-checked
+  if (!session || !session.uid) return { denied: text('Sign in first.', 401) };
+  const g = grants(session.uid, session.tiers, env);        // OWNER_IDS, server-side
+  if (!g.owner) return { denied: text('Creator account only.', 403) };
+  if (!env.TIERS_KV) return { denied: text('TIERS_KV is not bound.', 503) };
+  return { session };
+}
+
+/* Upload one slideshow image. It is stored as pending (expires in 2 days) and
+   only becomes permanent when a settings save lists it, so images dropped in
+   and never saved clean themselves up. */
+async function siteImagePost(request, env) {
+  if (request.method !== 'POST') return text('POST only', 405);
+  const type = (request.headers.get('content-type') || '').toLowerCase().split(';')[0].trim();
+  if (!IMG_TYPES.includes(type)) return json({ ok: false, error: 'Use a WebP, JPEG, PNG or GIF image.' }, 415);
+  const { denied } = await ownerOnly(request, env);
+  if (denied) return denied;
+  const declared = Number(request.headers.get('content-length') || 0);
+  if (declared > IMG_BYTES) return json({ ok: false, error: 'Image is too large (4 MB max).' }, 413);
+  const bytes = await request.arrayBuffer();
+  if (!bytes.byteLength || bytes.byteLength > IMG_BYTES) return json({ ok: false, error: 'Image is empty or too large (4 MB max).' }, 413);
+  const id = [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2, '0')).join('');
+  await env.TIERS_KV.put('img:' + id, bytes, { metadata: { type }, expirationTtl: IMG_PENDING_TTL });
+  return json({ ok: true, id });
+}
+
+/* Public: serve a slideshow image. Ids are random and never reused, so the
+   response can be cached for good. */
+async function siteImageGet(id, env) {
+  if (!IMG_ID.test(id) || !env.TIERS_KV) return text('Not found', 404);
+  const { value, metadata } = await env.TIERS_KV.getWithMetadata('img:' + id, { type: 'arrayBuffer' });
+  if (!value) return text('Not found', 404);
+  const type = metadata && IMG_TYPES.includes(metadata.type) ? metadata.type : 'application/octet-stream';
+  return new Response(value, { headers: {
+    'content-type': type,
+    'cache-control': 'public, max-age=31536000, immutable',
+    'x-content-type-options': 'nosniff'
+  } });
 }
 
 /* ---------- signed cookie ---------- */
