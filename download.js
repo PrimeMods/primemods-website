@@ -292,7 +292,8 @@ async function packMeta(env, sources, opts, buildId) {
 /* The Bedrock equivalent: manifest.json instead of pack.mcmeta. Same job —
    describe the build in the in-game pack list and stamp it with the build id, so
    an .mcpack is traceable to the account that downloaded it exactly as a .zip
-   is. Add-ons are Java-only, so only early access can change the description. */
+   is. Add-ons are Java-only, so only early access changes it: the beta's
+   description and version numbers replace the base's. */
 async function packManifest(env, sources, opts, buildId) {
   try {
     const base = sources[0];
@@ -307,6 +308,20 @@ async function packManifest(env, sources, opts, buildId) {
       const em = e ? await readPackJson(env, earlySrc, e) : null;
       const d = em && em.header && em.header.description;
       if (typeof d === 'string' && d.trim()) man.header.description = d.trim();
+      // The beta must carry its own version. Bedrock tells packs apart by
+      // uuid + version, so a beta stamped with the base's version is taken
+      // for the base pack already installed and is not imported.
+      const isVer = v => Array.isArray(v) && v.length === 3 && v.every(n => Number.isInteger(n) && n >= 0);
+      if (em && em.header) {
+        if (isVer(em.header.version)) man.header.version = em.header.version;
+        if (isVer(em.header.min_engine_version)) man.header.min_engine_version = em.header.min_engine_version;
+      }
+      if (em && Array.isArray(em.modules) && Array.isArray(man.modules)) {
+        man.modules.forEach((m, i) => {
+          const src = em.modules.find(x => x && x.uuid === m.uuid) || em.modules[i];
+          if (src && isVer(src.version)) m.version = src.version;
+        });
+      }
     }
 
     delete man.phdt;
